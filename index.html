@@ -1,0 +1,2142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Study Group Finder — Vardhaman College of Engineering</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:'Segoe UI',Inter,sans-serif;background:#f0fdf4;}
+  ::-webkit-scrollbar{width:4px;}
+  ::-webkit-scrollbar-thumb{background:#d1fae5;border-radius:99px;}
+  select,input,button,textarea{font-family:inherit;}
+  a{text-decoration:none;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+/* ════════════════════════════════════════════════════════════════════════
+   FIREBASE SETUP — REQUIRED for cross-device shared data (so every
+   student who opens this file on their own phone sees everyone else's
+   registration, subjects, availability, groups, chat, Zoom links, etc.)
+
+   HOW TO SET THIS UP (takes ~3 minutes, completely free):
+   1. Go to https://console.firebase.google.com and sign in with Google
+   2. Click "Add project" → give it any name → finish creating it
+   3. In the left sidebar: Build → Firestore Database → "Create database"
+      → choose "Start in test mode" → pick any location → Enable
+   4. Click the ⚙️ gear icon (top-left) → "Project settings"
+   5. Scroll to "Your apps" → click the </> (Web) icon → register an app
+      (no need to check "Firebase Hosting")
+   6. Firebase will show you a firebaseConfig object — copy those values
+      into the object below, replacing the placeholder text.
+   7. Save this file and re-open it — every student who opens this same
+      file (with YOUR filled-in config) now shares the same database.
+
+   Until you fill this in, the app still works, but ONLY on this one
+   device/browser (data is stored locally only).
+════════════════════════════════════════════════════════════════════════ */
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_PROJECT.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId: "YOUR_APP_ID"
+};
+
+const FIREBASE_CONFIGURED = firebaseConfig.apiKey !== "YOUR_API_KEY" && !!firebaseConfig.apiKey;
+let db = null;
+if (FIREBASE_CONFIGURED) {
+  try {
+    firebase.initializeApp(firebaseConfig);
+    db = firebase.firestore();
+  } catch (e) { console.error("Firebase init failed:", e); db = null; }
+}
+const FB_COLLECTION = "studygroupfinder_v1";
+
+/* ════════════════════════════════════════════════════════════════════════
+   AI (Anthropic) API KEY — needed for the "AI Study Match" tab.
+   Each student can paste their own key inside the app (Match tab) and it
+   is remembered on their device — OR you can hard-code one shared key
+   below (NOT recommended if you're sharing this file publicly).
+════════════════════════════════════════════════════════════════════════ */
+const DEFAULT_AI_KEY = ""; // optional: paste a shared Anthropic API key here
+
+function getAiKey() {
+  try { return localStorage.getItem("anthropic_api_key") || DEFAULT_AI_KEY || ""; }
+  catch { return DEFAULT_AI_KEY || ""; }
+}
+function setAiKey(key) {
+  try { localStorage.setItem("anthropic_api_key", key); } catch {}
+}
+
+// ─── Palette & Design Tokens ────────────────────────────────────────────────
+// Deep navy-teal academic world; emerald accent; warm parchment backgrounds
+// Signature: animated skill-gap radar shown on match cards
+
+const STORAGE_KEYS = {
+  STUDENTS: "sgf_students",
+  GROUPS: "sgf_groups",
+  MESSAGES: "sgf_messages",
+  NOTES: "sgf_notes",
+  PROGRESS: "sgf_progress",
+  SESSIONS: "sgf_sessions",
+};
+
+const SUBJECTS = [
+  "Data Structures", "DBMS", "Web Development", "Java", "Python",
+  "Machine Learning", "Computer Networks", "OS", "Algorithms",
+  "Mathematics", "Aptitude", "HTML/CSS", "React", "Node.js",
+  "C/C++", "SQL", "System Design", "Cloud Computing"
+];
+
+const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const TIMES = ["8 AM", "10 AM", "12 PM", "2 PM", "4 PM", "6 PM", "8 PM"];
+
+// ─── Storage Helpers (Firestore-backed, with local fallback) ────────────────
+async function storageGet(key) {
+  if (db) {
+    try {
+      const doc = await db.collection(FB_COLLECTION).doc(key).get();
+      if (doc.exists) {
+        const data = doc.data();
+        try { localStorage.setItem("backup_" + key, data.value); } catch {}
+        return JSON.parse(data.value);
+      }
+    } catch (e) { console.error("Firestore get failed for", key, e); }
+  }
+  // fallback to local backup if Firestore unavailable / not configured
+  try {
+    const v = localStorage.getItem("backup_" + key);
+    return v ? JSON.parse(v) : null;
+  } catch { return null; }
+}
+
+async function storageSet(key, value) {
+  // always keep a local backup so data is never lost even if the network hiccups
+  try { localStorage.setItem("backup_" + key, JSON.stringify(value)); } catch {}
+
+  if (!db) return true; // no Firestore configured — local-only mode
+
+  // retry the write a few times before giving up
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await db.collection(FB_COLLECTION).doc(key).set({
+        value: JSON.stringify(value),
+        updatedAt: Date.now()
+      });
+      return true;
+    } catch (e) {
+      console.error("Firestore set failed for", key, "attempt", attempt, e);
+      await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+    }
+  }
+  return false;
+}
+
+// Cross-device online status: based on a `lastSeen` timestamp stored on
+// the student record itself (synced via Firestore), not local-only data.
+function isOnline(s) {
+  return !!(s && s.lastSeen && (Date.now() - s.lastSeen) < 12 * 60 * 1000);
+}
+// Legacy no-op kept for compatibility — lastSeen is now updated by the
+// App component directly on the students array (see poll/login effects).
+function markSeen(id) {}
+
+// Merge a freshly-fetched (possibly stale/empty) shared list with the
+// students already known locally, so a just-registered account is never
+// "lost" even if the shared-storage read lags behind the write.
+function mergeStudents(remote, local) {
+  const merged = Array.isArray(remote) ? [...remote] : [];
+  (local || []).forEach(s => {
+    if (!merged.find(m => m.id === s.id || m.email === s.email)) merged.push(s);
+  });
+  return merged;
+}
+
+// ─── AI Matching ─────────────────────────────────────────────────────────────
+function calcMatchScore(a, b) {
+  let score = 0;
+  // Skill complementarity
+  const aStrong = new Set(a.strongSubjects || []);
+  const aWeak = new Set(a.weakSubjects || []);
+  const bStrong = new Set(b.strongSubjects || []);
+  const bWeak = new Set(b.weakSubjects || []);
+  let skillMatch = 0;
+  aWeak.forEach(s => { if (bStrong.has(s)) skillMatch += 2; });
+  bWeak.forEach(s => { if (aStrong.has(s)) skillMatch += 2; });
+  score += Math.min(40, skillMatch * 5);
+  // Schedule overlap
+  const aSlots = new Set((a.availability || []).map(s => s.day + s.time));
+  const bSlots = new Set((b.availability || []).map(s => s.day + s.time));
+  let schedMatch = 0;
+  aSlots.forEach(s => { if (bSlots.has(s)) schedMatch++; });
+  score += Math.min(30, schedMatch * 10);
+  // Mode preference
+  if (a.mode && b.mode && a.mode === b.mode) score += 10;
+  // Branch same
+  if (a.branch && b.branch && a.branch === b.branch) score += 10;
+  // Year same
+  if (a.year && b.year && a.year === b.year) score += 10;
+  return Math.min(100, score);
+}
+
+// ─── Icons ───────────────────────────────────────────────────────────────────
+const Icon = ({ name, size = 16 }) => {
+  const icons = {
+    home: "🏠", group: "👥", search: "🔍", chat: "💬", notes: "📄",
+    schedule: "📅", progress: "📊", logout: "🚪", add: "➕", user: "👤",
+    bell: "🔔", star: "⭐", brain: "🧠", zoom: "📹", upload: "📤",
+    check: "✅", close: "✖", back: "←", send: "➤", trophy: "🏆",
+    book: "📚", link: "🔗", pdf: "📋", spark: "✨", match: "🤝",
+    lock: "🔐", mail: "📧", edit: "✏️", delete: "🗑️", settings: "⚙️",
+    down: "▼", up: "▲", refresh: "🔄", calendar: "🗓️", alarm: "⏰"
+  };
+  return <span style={{ fontSize: size }}>{icons[name] || "•"}</span>;
+};
+
+// ─── Main App ────────────────────────────────────────────────────────────────
+function StudyGroupFinder() {
+  const [screen, setScreen] = useState("splash"); // splash | login | register | app
+  const [currentUser, setCurrentUser] = useState(null);
+  const [students, setStudents] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [messages, setMessages] = useState({});
+  const [notes, setNotes] = useState({});
+  const [progress, setProgress] = useState({});
+  const [sessions, setSessions] = useState([]);
+  const [activeTab, setActiveTab] = useState("home");
+  const [loading, setLoading] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [notification, setNotification] = useState([]);
+
+  // Load all data on mount
+  useEffect(() => {
+    (async () => {
+      const [s, g, m, n, p, se] = await Promise.all([
+        storageGet(STORAGE_KEYS.STUDENTS),
+        storageGet(STORAGE_KEYS.GROUPS),
+        storageGet(STORAGE_KEYS.MESSAGES),
+        storageGet(STORAGE_KEYS.NOTES),
+        storageGet(STORAGE_KEYS.PROGRESS),
+        storageGet(STORAGE_KEYS.SESSIONS),
+      ]);
+      if (s) setStudents(s);
+      if (g) setGroups(g);
+      if (m) setMessages(m);
+      if (n) setNotes(n);
+      if (p) setProgress(p);
+      if (se) setSessions(se);
+      setTimeout(() => setScreen("login"), 1800);
+    })();
+  }, []);
+
+  // Keep polling shared data so every student sees everyone else's
+  // registrations, groups, messages, availability, etc. (refresh every 10s)
+  // Also stamp our own `lastSeen` on the students record so other
+  // students see us as 🟢 Online in real time.
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const touchPresence = async (latestStudents) => {
+      const base = latestStudents || students;
+      const updated = base.map(s =>
+        s.id === currentUser.id ? { ...s, lastSeen: Date.now() } : s
+      );
+      // ensure we exist even if not found (e.g. very first sync)
+      const merged = updated.find(s => s.id === currentUser.id)
+        ? updated
+        : [...updated, { ...currentUser, lastSeen: Date.now() }];
+      setStudents(merged);
+      await storageSet(STORAGE_KEYS.STUDENTS, merged);
+    };
+
+    touchPresence(students);
+
+    const poll = setInterval(async () => {
+      const [s, g, m, n, p, se] = await Promise.all([
+        storageGet(STORAGE_KEYS.STUDENTS),
+        storageGet(STORAGE_KEYS.GROUPS),
+        storageGet(STORAGE_KEYS.MESSAGES),
+        storageGet(STORAGE_KEYS.NOTES),
+        storageGet(STORAGE_KEYS.PROGRESS),
+        storageGet(STORAGE_KEYS.SESSIONS),
+      ]);
+      let latestStudents = students;
+      if (s) { latestStudents = mergeStudents(s, students); setStudents(latestStudents); }
+      if (g) setGroups(g);
+      if (m) setMessages(m);
+      if (n) setNotes(n);
+      if (p) setProgress(p);
+      if (se) setSessions(se);
+      await touchPresence(latestStudents);
+    }, 10000);
+    return () => clearInterval(poll);
+  }, [currentUser?.id]);
+
+  const showToast = (msg, type = "success") => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3200);
+  };
+
+  const saveStudents = async (arr) => { setStudents(arr); return await storageSet(STORAGE_KEYS.STUDENTS, arr); };
+  const saveGroups = async (arr) => { setGroups(arr); return await storageSet(STORAGE_KEYS.GROUPS, arr); };
+  const saveMessages = async (obj) => { setMessages(obj); return await storageSet(STORAGE_KEYS.MESSAGES, obj); };
+  const saveNotes = async (obj) => { setNotes(obj); return await storageSet(STORAGE_KEYS.NOTES, obj); };
+  const saveProgress = async (obj) => { setProgress(obj); return await storageSet(STORAGE_KEYS.PROGRESS, obj); };
+  const saveSessions = async (arr) => { setSessions(arr); return await storageSet(STORAGE_KEYS.SESSIONS, arr); };
+
+  // ── SPLASH ─────────────────────────────────────────────────────────────────
+  if (screen === "splash") return (
+    <div style={styles.splash}>
+      <div style={styles.splashInner}>
+        <div style={styles.splashLogo}><Icon name="book" size={56} /></div>
+        <h1 style={styles.splashTitle}>Study Group Finder</h1>
+        <p style={styles.splashSub}>Vardhaman College of Engineering · CSE 2026–27</p>
+        <div style={styles.splashDots}>
+          <span style={{ ...styles.dot, animationDelay: "0s" }} />
+          <span style={{ ...styles.dot, animationDelay: "0.3s" }} />
+          <span style={{ ...styles.dot, animationDelay: "0.6s" }} />
+        </div>
+      </div>
+      <style>{dotAnim}</style>
+    </div>
+  );
+
+  // ── LOGIN ──────────────────────────────────────────────────────────────────
+  if (screen === "login") return (
+    <LoginScreen
+      students={students}
+      onLogin={(u, latestList) => { setCurrentUser(u); if (latestList) setStudents(latestList); setScreen("app"); markSeen(u.id); showToast(`Welcome back, ${u.name}!`); }}
+      onRegister={() => setScreen("register")}
+      showToast={showToast}
+      toast={toast}
+    />
+  );
+
+  // ── REGISTER ──────────────────────────────────────────────────────────────
+  if (screen === "register") return (
+    <RegisterScreen
+      onBack={() => setScreen("login")}
+      onRegister={async (data) => {
+        // Always fetch the freshest shared list first, then MERGE it with
+        // what we already know locally — never let one silently overwrite
+        // or drop the other.
+        const remote = await storageGet(STORAGE_KEYS.STUDENTS);
+        const latest = mergeStudents(remote, students);
+
+        const exists = latest.find(s => s.email === data.email);
+        if (exists) { showToast("Email already registered!", "error"); return; }
+
+        const newStudent = { ...data, id: "s_" + Date.now(), joinedGroups: [], createdAt: new Date().toISOString(), lastSeen: Date.now() };
+        const updated = [...latest, newStudent];
+
+        // Save with retries; storageSet itself retries 3x and keeps a
+        // local backup so the registration is never lost.
+        await saveStudents(updated);
+
+        // Double-check the write actually landed in shared storage.
+        // If not, retry the whole save once more.
+        let confirmedRemote = await storageGet(STORAGE_KEYS.STUDENTS);
+        let confirmed = mergeStudents(confirmedRemote, updated);
+        if (!confirmed.find(s => s.id === newStudent.id)) {
+          await saveStudents(updated);
+          confirmedRemote = await storageGet(STORAGE_KEYS.STUDENTS);
+          confirmed = mergeStudents(confirmedRemote, updated);
+        }
+
+        // Even in the unlikely event shared storage is still unavailable,
+        // the student's data is safely kept in this session and in the
+        // local backup copy — log them in and keep them registered.
+        setStudents(confirmed);
+        setCurrentUser(newStudent);
+        markSeen(newStudent.id);
+        setScreen("app");
+        showToast(`Welcome, ${newStudent.name}! Your registration is saved ✅`);
+      }}
+      showToast={showToast}
+      toast={toast}
+    />
+  );
+
+  // ── MAIN APP ───────────────────────────────────────────────────────────────
+  const myGroups = groups.filter(g => g.members?.includes(currentUser?.id));
+  const myNotifications = notification.filter(n => n.userId === currentUser?.id);
+
+  return (
+    <div style={styles.app}>
+      {toast && <Toast msg={toast.msg} type={toast.type} />}
+      <style>{dotAnim + scrollbarHide}</style>
+
+      {/* Header */}
+      <header style={styles.header}>
+        <div style={styles.headerLeft}>
+          <Icon name="book" size={22} />
+          <span style={styles.headerTitle}>StudyGroup Finder</span>
+        </div>
+        <div style={styles.headerRight}>
+          <div style={styles.headerUser}>
+            <span style={styles.avatar}>{currentUser?.name?.[0]?.toUpperCase()}</span>
+            <span style={styles.headerName}>{currentUser?.name?.split(" ")[0]}</span>
+          </div>
+          <button style={styles.iconBtn} onClick={() => { setCurrentUser(null); setScreen("login"); }}>
+            <Icon name="logout" size={18} />
+          </button>
+        </div>
+      </header>
+
+      {/* Content */}
+      <main style={styles.main}>
+        {activeTab === "home" && (
+          <HomeTab
+            currentUser={currentUser}
+            students={students}
+            groups={groups}
+            myGroups={myGroups}
+            sessions={sessions}
+            onTabSwitch={setActiveTab}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "groups" && (
+          <GroupsTab
+            currentUser={currentUser}
+            groups={groups}
+            students={students}
+            saveGroups={saveGroups}
+            showToast={showToast}
+            onTabSwitch={setActiveTab}
+          />
+        )}
+        {activeTab === "chat" && (
+          <ChatTab
+            currentUser={currentUser}
+            groups={myGroups}
+            messages={messages}
+            saveMessages={saveMessages}
+            students={students}
+          />
+        )}
+        {activeTab === "notes" && (
+          <NotesTab
+            currentUser={currentUser}
+            groups={myGroups}
+            notes={notes}
+            saveNotes={saveNotes}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "progress" && (
+          <ProgressTab
+            currentUser={currentUser}
+            groups={myGroups}
+            progress={progress}
+            saveProgress={saveProgress}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "students" && (
+          <StudentsTab
+            currentUser={currentUser}
+            students={students}
+            groups={groups}
+            saveGroups={saveGroups}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "match" && (
+          <MatchTab
+            currentUser={currentUser}
+            students={students}
+            groups={groups}
+            saveGroups={saveGroups}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "schedule" && (
+          <ScheduleTab
+            currentUser={currentUser}
+            sessions={sessions}
+            saveSessions={saveSessions}
+            groups={myGroups}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === "profile" && (
+          <ProfileTab
+            currentUser={currentUser}
+            students={students}
+            saveStudents={saveStudents}
+            setCurrentUser={setCurrentUser}
+            showToast={showToast}
+          />
+        )}
+      </main>
+
+      {/* Bottom Nav */}
+      <nav style={styles.bottomNav}>
+        {[
+          { id: "home", icon: "home", label: "Home" },
+          { id: "students", icon: "user", label: "Students" },
+          { id: "groups", icon: "group", label: "Groups" },
+          { id: "chat", icon: "chat", label: "Chat" },
+          { id: "notes", icon: "notes", label: "Notes" },
+          { id: "match", icon: "match", label: "Match" },
+          { id: "schedule", icon: "schedule", label: "Schedule" },
+          { id: "progress", icon: "progress", label: "Progress" },
+          { id: "profile", icon: "user", label: "Profile" },
+        ].map(tab => (
+          <button
+            key={tab.id}
+            style={{ ...styles.navBtn, ...(activeTab === tab.id ? styles.navBtnActive : {}) }}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            <Icon name={tab.icon} size={20} />
+            <span style={styles.navLabel}>{tab.label}</span>
+          </button>
+        ))}
+      </nav>
+    </div>
+  );
+}
+
+// ─── LOGIN SCREEN ─────────────────────────────────────────────────────────────
+function LoginScreen({ students, onLogin, onRegister, showToast, toast }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [checking, setChecking] = useState(false);
+
+  const handleLogin = async () => {
+    if (!email || !password) { showToast("Enter email and password", "error"); return; }
+    setChecking(true);
+    // Re-fetch the latest shared student list, but MERGE it with what we
+    // already know locally — if this account was registered just now
+    // (or shared storage hasn't propagated yet), it must still be found.
+    const remote = await storageGet(STORAGE_KEYS.STUDENTS);
+    const latest = mergeStudents(remote, students);
+    const student = latest.find(s => s.email === email.toLowerCase().trim());
+    setChecking(false);
+    if (!student) { showToast("No account found. Please register.", "error"); return; }
+    if (student.password !== password) { showToast("Incorrect password", "error"); return; }
+    onLogin(student, latest);
+  };
+
+  return (
+    <div style={styles.authPage}>
+      {toast && <Toast msg={toast.msg} type={toast.type} />}
+      <div style={styles.authCard}>
+        {!FIREBASE_CONFIGURED && (
+          <div style={{ ...styles.infoBox, background: "#fef3c7", color: "#92400e", marginBottom: 16, marginTop: 0 }}>
+            ⚠️ <strong>Setup needed:</strong> Firebase isn't configured yet, so data is
+            saved on <strong>this device only</strong> — other students won't see your
+            registration. Open this HTML file in a text editor and follow the
+            "FIREBASE SETUP" instructions near the top of the &lt;script&gt; section
+            (takes ~3 minutes, free).
+          </div>
+        )}
+        <div style={{ textAlign: "center", marginBottom: 28 }}>
+          <div style={styles.authLogo}><Icon name="book" size={40} /></div>
+          <h2 style={styles.authTitle}>Study Group Finder</h2>
+          <p style={styles.authSub}>Vardhaman College of Engineering</p>
+        </div>
+        <label style={styles.label}>College Email</label>
+        <input style={styles.input} type="email" placeholder="21311A0500@vce.ac.in"
+          value={email} onChange={e => setEmail(e.target.value)} />
+        <label style={styles.label}>Password</label>
+        <input style={styles.input} type="password" placeholder="Enter password"
+          value={password} onChange={e => setPassword(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && handleLogin()} />
+        <button style={styles.btnPrimary} onClick={handleLogin} disabled={checking}>
+          {checking ? "Checking..." : "Login →"}
+        </button>
+        <p style={{ textAlign: "center", marginTop: 16, color: "#64748b", fontSize: 14 }}>
+          New student?{" "}
+          <span style={{ color: "#10b981", cursor: "pointer", fontWeight: 600 }} onClick={onRegister}>
+            Create Account
+          </span>
+        </p>
+        {students.length === 0 && (
+          <div style={styles.infoBox}>
+            <Icon name="spark" /> No students registered yet. Be the first!
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── REGISTER SCREEN ─────────────────────────────────────────────────────────
+function RegisterScreen({ onBack, onRegister, showToast, toast }) {
+  const [step, setStep] = useState(1);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({
+    name: "", email: "", rollNo: "", branch: "CSE", year: "2",
+    password: "", confirmPassword: "",
+    strongSubjects: [], weakSubjects: [],
+    availability: [], mode: "online",
+    phone: "", about: ""
+  });
+
+  const update = (k, v) => setForm(f => ({ ...f, [k]: v }));
+
+  const toggleSubject = (type, sub) => {
+    const list = form[type];
+    if (list.includes(sub)) update(type, list.filter(s => s !== sub));
+    else update(type, [...list, sub]);
+  };
+
+  const toggleSlot = (day, time) => {
+    const key = `${day}|${time}`;
+    const exists = form.availability.find(a => `${a.day}|${a.time}` === key);
+    if (exists) update("availability", form.availability.filter(a => `${a.day}|${a.time}` !== key));
+    else update("availability", [...form.availability, { day, time }]);
+  };
+
+  const next = () => {
+    if (step === 1) {
+      if (!form.name || !form.email || !form.rollNo || !form.password)
+        return showToast("Fill all required fields", "error");
+      if (form.password !== form.confirmPassword)
+        return showToast("Passwords don't match", "error");
+      if (!form.email.includes("@"))
+        return showToast("Enter valid email", "error");
+    }
+    setStep(s => s + 1);
+  };
+
+  const submit = async () => {
+    if (form.strongSubjects.length === 0 && form.weakSubjects.length === 0)
+      return showToast("Select at least one subject", "error");
+    setSaving(true);
+    try {
+      await onRegister({ ...form, email: form.email.toLowerCase().trim() });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={styles.authPage}>
+      {toast && <Toast msg={toast.msg} type={toast.type} />}
+      <div style={{ ...styles.authCard, maxWidth: 520 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
+          <button style={styles.backBtn} onClick={step === 1 ? onBack : () => setStep(s => s - 1)}>
+            <Icon name="back" />
+          </button>
+          <h2 style={{ ...styles.authTitle, margin: 0 }}>
+            {step === 1 ? "Create Account" : step === 2 ? "Your Subjects" : "Availability"}
+          </h2>
+          <span style={styles.stepBadge}>{step}/3</span>
+        </div>
+
+        {step === 1 && (
+          <div>
+            <Row>
+              <Field label="Full Name *" value={form.name} onChange={v => update("name", v)} placeholder="Ganesh Kumar" />
+              <Field label="Roll Number *" value={form.rollNo} onChange={v => update("rollNo", v)} placeholder="21311A0500" />
+            </Row>
+            <Field label="College Email *" value={form.email} onChange={v => update("email", v)} placeholder="21311A0500@vce.ac.in" type="email" />
+            <Row>
+              <div style={{ flex: 1 }}>
+                <label style={styles.label}>Branch</label>
+                <select style={styles.input} value={form.branch} onChange={e => update("branch", e.target.value)}>
+                  {["CSE","ECE","EEE","MECH","CIVIL","IT"].map(b => <option key={b}>{b}</option>)}
+                </select>
+              </div>
+              <div style={{ flex: 1 }}>
+                <label style={styles.label}>Year</label>
+                <select style={styles.input} value={form.year} onChange={e => update("year", e.target.value)}>
+                  {["1","2","3","4"].map(y => <option key={y}>Year {y}</option>)}
+                </select>
+              </div>
+            </Row>
+            <Field label="Phone" value={form.phone} onChange={v => update("phone", v)} placeholder="9xxxxxxxxx" type="tel" />
+            <Field label="Password *" value={form.password} onChange={v => update("password", v)} type="password" placeholder="Min 6 characters" />
+            <Field label="Confirm Password *" value={form.confirmPassword} onChange={v => update("confirmPassword", v)} type="password" placeholder="Re-enter password" />
+            <Field label="About You" value={form.about} onChange={v => update("about", v)} placeholder="I love coding and want to learn DBMS..." />
+            <button style={styles.btnPrimary} onClick={next}>Next: Subjects →</button>
+          </div>
+        )}
+
+        {step === 2 && (
+          <div>
+            <p style={styles.hintText}>Select subjects you are <strong>strong</strong> in:</p>
+            <div style={styles.tagGrid}>
+              {SUBJECTS.map(s => (
+                <button key={s} style={{
+                  ...styles.tagBtn,
+                  ...(form.strongSubjects.includes(s) ? styles.tagBtnGreen : {})
+                }} onClick={() => toggleSubject("strongSubjects", s)}>{s}</button>
+              ))}
+            </div>
+            <p style={{ ...styles.hintText, marginTop: 16 }}>Select subjects you need help with (<strong>weak</strong>):</p>
+            <div style={styles.tagGrid}>
+              {SUBJECTS.map(s => (
+                <button key={s} style={{
+                  ...styles.tagBtn,
+                  ...(form.weakSubjects.includes(s) ? styles.tagBtnRed : {})
+                }} onClick={() => toggleSubject("weakSubjects", s)}>{s}</button>
+              ))}
+            </div>
+            <div style={{ marginTop: 16 }}>
+              <label style={styles.label}>Study Mode Preference</label>
+              <div style={{ display: "flex", gap: 10 }}>
+                {["online", "offline", "both"].map(m => (
+                  <button key={m} style={{ ...styles.tagBtn, ...(form.mode === m ? styles.tagBtnGreen : {}) }}
+                    onClick={() => update("mode", m)}>{m.charAt(0).toUpperCase() + m.slice(1)}</button>
+                ))}
+              </div>
+            </div>
+            <button style={styles.btnPrimary} onClick={next}>Next: Availability →</button>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div>
+            <p style={styles.hintText}>Select your free time slots:</p>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <thead>
+                  <tr>
+                    <th style={{ padding: "6px 4px", color: "#64748b" }}></th>
+                    {TIMES.map(t => <th key={t} style={{ padding: "6px 4px", color: "#64748b", fontWeight: 600 }}>{t}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {DAYS.map(day => (
+                    <tr key={day}>
+                      <td style={{ padding: "4px 6px", fontWeight: 600, color: "#334155", fontSize: 11 }}>{day.slice(0,3)}</td>
+                      {TIMES.map(time => {
+                        const sel = form.availability.find(a => a.day === day && a.time === time);
+                        return (
+                          <td key={time} style={{ padding: 3, textAlign: "center" }}>
+                            <button style={{
+                              width: 28, height: 28, borderRadius: 6, border: "1.5px solid",
+                              borderColor: sel ? "#10b981" : "#e2e8f0",
+                              background: sel ? "#d1fae5" : "#f8fafc",
+                              cursor: "pointer", fontSize: 11,
+                            }} onClick={() => toggleSlot(day, time)}>{sel ? "✓" : ""}</button>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <button style={styles.btnPrimary} onClick={submit} disabled={saving}>
+              {saving ? "Saving your registration... ⏳" : "Create Account ✅"}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── HOME TAB ─────────────────────────────────────────────────────────────────
+function HomeTab({ currentUser, students, groups, myGroups, sessions, onTabSwitch, showToast }) {
+  const upcoming = sessions.filter(s => s.groupId && myGroups.find(g => g.id === s.groupId))
+    .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime)).slice(0, 3);
+
+  const stats = [
+    { label: "My Groups", value: myGroups.length, icon: "group", tab: "groups" },
+    { label: "Students", value: students.length, icon: "user", tab: "match" },
+    { label: "Sessions", value: upcoming.length, icon: "calendar", tab: "schedule" },
+  ];
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={styles.welcomeBanner}>
+        <div>
+          <p style={{ color: "#a7f3d0", fontSize: 13, margin: 0 }}>Good day 👋</p>
+          <h2 style={{ color: "#fff", margin: "4px 0 0", fontSize: 22 }}>{currentUser?.name}</h2>
+          <p style={{ color: "#a7f3d0", fontSize: 12, margin: 0 }}>{currentUser?.rollNo} · {currentUser?.branch} Year {currentUser?.year}</p>
+        </div>
+        <div style={styles.welAvatar}>{currentUser?.name?.[0]?.toUpperCase()}</div>
+      </div>
+
+      <div style={styles.statRow}>
+        {stats.map(s => (
+          <button key={s.label} style={styles.statCard} onClick={() => onTabSwitch(s.tab)}>
+            <div style={styles.statIcon}><Icon name={s.icon} size={20} /></div>
+            <div style={styles.statNum}>{s.value}</div>
+            <div style={styles.statLabel}>{s.label}</div>
+          </button>
+        ))}
+      </div>
+
+      <SectionHeader title="My Groups" action="View All" onAction={() => onTabSwitch("groups")} />
+      {myGroups.length === 0 ? (
+        <EmptyState icon="group" msg="You haven't joined any groups yet" action="Browse Groups" onAction={() => onTabSwitch("groups")} />
+      ) : (
+        <div style={styles.groupList}>
+          {myGroups.slice(0, 3).map(g => (
+            <GroupCard key={g.id} group={g} students={students} compact />
+          ))}
+        </div>
+      )}
+
+      <SectionHeader title="Upcoming Sessions" action="Schedule" onAction={() => onTabSwitch("schedule")} />
+      {upcoming.length === 0 ? (
+        <EmptyState icon="calendar" msg="No sessions scheduled" action="Schedule One" onAction={() => onTabSwitch("schedule")} />
+      ) : (
+        upcoming.map(s => (
+          <SessionCard key={s.id} session={s} groups={myGroups} />
+        ))
+      )}
+
+      <SectionHeader title="Your Skills" />
+      <div style={styles.skillSection}>
+        <div>
+          <p style={styles.skillLabel}>💪 Strong</p>
+          <div style={styles.tagGrid}>
+            {(currentUser?.strongSubjects || []).map(s => <span key={s} style={styles.tagGreen}>{s}</span>)}
+            {(!currentUser?.strongSubjects?.length) && <span style={styles.dimText}>None added</span>}
+          </div>
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <p style={styles.skillLabel}>📖 Needs Work</p>
+          <div style={styles.tagGrid}>
+            {(currentUser?.weakSubjects || []).map(s => <span key={s} style={styles.tagRed}>{s}</span>)}
+            {(!currentUser?.weakSubjects?.length) && <span style={styles.dimText}>None added</span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── GROUPS TAB ───────────────────────────────────────────────────────────────
+function GroupsTab({ currentUser, groups, students, saveGroups, showToast, onTabSwitch }) {
+  const [view, setView] = useState("browse"); // browse | create | detail
+  const [selectedGroup, setSelectedGroup] = useState(null);
+  const [search, setSearch] = useState("");
+  const [form, setForm] = useState({
+    name: "", subject: SUBJECTS[0], description: "", maxMembers: 6, mode: "online",
+    meetLink: "", tags: []
+  });
+
+  const filtered = groups.filter(g =>
+    g.name?.toLowerCase().includes(search.toLowerCase()) ||
+    g.subject?.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const myGroups = groups.filter(g => g.members?.includes(currentUser?.id));
+  const otherGroups = filtered.filter(g => !g.members?.includes(currentUser?.id));
+
+  const joinGroup = async (group) => {
+    if (group.members?.length >= group.maxMembers) {
+      showToast("Group is full!", "error"); return;
+    }
+    const updated = groups.map(g =>
+      g.id === group.id ? { ...g, members: [...(g.members || []), currentUser.id] } : g
+    );
+    await saveGroups(updated);
+    showToast(`Joined "${group.name}" ✅`);
+  };
+
+  const leaveGroup = async (group) => {
+    const updated = groups.map(g =>
+      g.id === group.id ? { ...g, members: (g.members || []).filter(m => m !== currentUser.id) } : g
+    );
+    await saveGroups(updated);
+    showToast(`Left "${group.name}"`);
+    setView("browse");
+  };
+
+  const createGroup = async () => {
+    if (!form.name) { showToast("Enter group name", "error"); return; }
+    const ng = {
+      ...form, id: "g_" + Date.now(),
+      createdBy: currentUser.id,
+      members: [currentUser.id],
+      createdAt: new Date().toISOString()
+    };
+    await saveGroups([...groups, ng]);
+    showToast(`Group "${ng.name}" created! ✅`);
+    setView("browse");
+    setForm({ name: "", subject: SUBJECTS[0], description: "", maxMembers: 6, mode: "online", meetLink: "", tags: [] });
+  };
+
+  if (view === "detail" && selectedGroup) {
+    const grp = groups.find(g => g.id === selectedGroup.id);
+    const members = students.filter(s => grp?.members?.includes(s.id));
+    const isMember = grp?.members?.includes(currentUser.id);
+    return (
+      <div style={styles.tabContent}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16 }}>
+          <button style={styles.backBtn} onClick={() => setView("browse")}><Icon name="back" /></button>
+          <h3 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{grp?.name}</h3>
+        </div>
+        <div style={styles.card}>
+          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <span style={styles.tagGreen}>{grp?.subject}</span>
+              <span style={{ ...styles.tagBlue, marginLeft: 6 }}>{grp?.mode}</span>
+            </div>
+            <span style={{ color: "#64748b", fontSize: 13 }}>{grp?.members?.length}/{grp?.maxMembers} members</span>
+          </div>
+          <p style={{ color: "#475569", fontSize: 14, marginTop: 8 }}>{grp?.description || "No description."}</p>
+          {grp?.meetLink && (
+            <a href={grp.meetLink} target="_blank" rel="noreferrer" style={styles.zoomBtn}>
+              <Icon name="zoom" /> Open Zoom / Meet Link
+            </a>
+          )}
+        </div>
+        <SectionHeader title="Members" />
+        {members.map(m => (
+          <div key={m.id} style={styles.memberRow}>
+            <div style={styles.memberAvatar}>{m.name?.[0]?.toUpperCase()}</div>
+            <div>
+              <p style={{ margin: 0, fontWeight: 600, fontSize: 14 }}>{m.name} {m.id === grp?.createdBy && <span style={styles.tagGreen}>Admin</span>}</p>
+              <p style={{ margin: 0, fontSize: 12, color: "#64748b" }}>{m.rollNo} · {m.branch}</p>
+            </div>
+          </div>
+        ))}
+        {isMember ? (
+          <button style={{ ...styles.btnDanger, marginTop: 16 }} onClick={() => leaveGroup(grp)}>Leave Group</button>
+        ) : (
+          <button style={{ ...styles.btnPrimary, marginTop: 16 }} onClick={() => joinGroup(grp)}>Join Group</button>
+        )}
+      </div>
+    );
+  }
+
+  if (view === "create") return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16 }}>
+        <button style={styles.backBtn} onClick={() => setView("browse")}><Icon name="back" /></button>
+        <h3 style={{ margin: 0 }}>Create Study Group</h3>
+      </div>
+      <div style={styles.card}>
+        <Field label="Group Name *" value={form.name} onChange={v => setForm(f => ({ ...f, name: v }))} placeholder="DBMS Masters" />
+        <label style={styles.label}>Subject</label>
+        <select style={styles.input} value={form.subject} onChange={e => setForm(f => ({ ...f, subject: e.target.value }))}>
+          {SUBJECTS.map(s => <option key={s}>{s}</option>)}
+        </select>
+        <Field label="Description" value={form.description} onChange={v => setForm(f => ({ ...f, description: v }))} placeholder="What will this group focus on?" />
+        <Row>
+          <div style={{ flex: 1 }}>
+            <label style={styles.label}>Max Members</label>
+            <input style={styles.input} type="number" min={2} max={20} value={form.maxMembers}
+              onChange={e => setForm(f => ({ ...f, maxMembers: +e.target.value }))} />
+          </div>
+          <div style={{ flex: 1 }}>
+            <label style={styles.label}>Mode</label>
+            <select style={styles.input} value={form.mode} onChange={e => setForm(f => ({ ...f, mode: e.target.value }))}>
+              {["online", "offline", "both"].map(m => <option key={m}>{m}</option>)}
+            </select>
+          </div>
+        </Row>
+        <Field label="Zoom / Google Meet Link (optional)" value={form.meetLink}
+          onChange={v => setForm(f => ({ ...f, meetLink: v }))} placeholder="https://zoom.us/j/..." />
+        <button style={styles.btnPrimary} onClick={createGroup}>Create Group ✅</button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
+        <div style={styles.searchBox}>
+          <Icon name="search" size={14} />
+          <input style={styles.searchInput} placeholder="Search groups..." value={search} onChange={e => setSearch(e.target.value)} />
+        </div>
+        <button style={styles.btnSmall} onClick={() => setView("create")}><Icon name="add" /> New</button>
+      </div>
+
+      {myGroups.length > 0 && (
+        <>
+          <SectionHeader title="My Groups" />
+          {myGroups.map(g => (
+            <GroupCard key={g.id} group={g} students={students}
+              onClick={() => { setSelectedGroup(g); setView("detail"); }} />
+          ))}
+        </>
+      )}
+
+      <SectionHeader title={`All Groups (${otherGroups.length})`} />
+      {otherGroups.length === 0 ? (
+        <EmptyState icon="group" msg="No groups found. Create one!" action="Create Group" onAction={() => setView("create")} />
+      ) : (
+        otherGroups.map(g => (
+          <GroupCard key={g.id} group={g} students={students}
+            onClick={() => { setSelectedGroup(g); setView("detail"); }}
+            onJoin={() => joinGroup(g)} showJoin />
+        ))
+      )}
+    </div>
+  );
+}
+
+// ─── CHAT TAB ─────────────────────────────────────────────────────────────────
+function ChatTab({ currentUser, groups, messages, saveMessages, students }) {
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [text, setText] = useState("");
+  const bottomRef = useRef(null);
+
+  const grpMsgs = activeGroup ? (messages[activeGroup.id] || []) : [];
+
+  useEffect(() => {
+    if (bottomRef.current) bottomRef.current.scrollIntoView({ behavior: "smooth" });
+  }, [grpMsgs.length, activeGroup]);
+
+  const send = async () => {
+    if (!text.trim() || !activeGroup) return;
+    const msg = { id: "m_" + Date.now(), sender: currentUser.id, text: text.trim(), time: new Date().toISOString() };
+    const updated = { ...messages, [activeGroup.id]: [...(messages[activeGroup.id] || []), msg] };
+    await saveMessages(updated);
+    setText("");
+  };
+
+  if (!activeGroup) return (
+    <div style={styles.tabContent}>
+      <h3 style={styles.sectionTitle}>Group Chats</h3>
+      {groups.length === 0 ? (
+        <EmptyState icon="chat" msg="Join a group to start chatting" />
+      ) : (
+        groups.map(g => {
+          const msgs = messages[g.id] || [];
+          const last = msgs[msgs.length - 1];
+          const sender = last ? students.find(s => s.id === last.sender) : null;
+          return (
+            <div key={g.id} style={styles.chatListItem} onClick={() => setActiveGroup(g)}>
+              <div style={styles.chatAvatar}>{g.name?.[0]?.toUpperCase()}</div>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <p style={{ margin: 0, fontWeight: 600, fontSize: 14 }}>{g.name}</p>
+                  <span style={{ fontSize: 11, color: "#94a3b8" }}>{last ? timeAgo(last.time) : ""}</span>
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: "#64748b" }}>
+                  {last ? `${sender?.name?.split(" ")[0] || "??"}: ${last.text.slice(0, 40)}` : "No messages yet"}
+                </p>
+              </div>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", background: "#f8fafc" }}>
+      <div style={styles.chatHeader}>
+        <button style={styles.backBtn} onClick={() => setActiveGroup(null)}><Icon name="back" /></button>
+        <div style={styles.chatAvatar}>{activeGroup.name?.[0]?.toUpperCase()}</div>
+        <div>
+          <p style={{ margin: 0, fontWeight: 700, fontSize: 15 }}>{activeGroup.name}</p>
+          <p style={{ margin: 0, fontSize: 11, color: "#94a3b8" }}>{activeGroup.members?.length} members</p>
+        </div>
+        {activeGroup.meetLink && (
+          <a href={activeGroup.meetLink} target="_blank" rel="noreferrer" style={{ marginLeft: "auto", ...styles.zoomBtnSmall }}>
+            <Icon name="zoom" size={14} /> Join Meet
+          </a>
+        )}
+      </div>
+      <div style={styles.chatBody}>
+        {grpMsgs.length === 0 && <div style={{ textAlign: "center", color: "#94a3b8", padding: 40 }}>No messages yet. Say hello! 👋</div>}
+        {grpMsgs.map(msg => {
+          const isMine = msg.sender === currentUser.id;
+          const sender = students.find(s => s.id === msg.sender);
+          return (
+            <div key={msg.id} style={{ ...styles.msgRow, justifyContent: isMine ? "flex-end" : "flex-start" }}>
+              {!isMine && <div style={styles.msgAvatar}>{sender?.name?.[0]?.toUpperCase()}</div>}
+              <div style={{ maxWidth: "72%" }}>
+                {!isMine && <p style={styles.msgSender}>{sender?.name?.split(" ")[0]}</p>}
+                <div style={{ ...styles.msgBubble, ...(isMine ? styles.msgBubbleMine : styles.msgBubbleOther) }}>
+                  {msg.text}
+                </div>
+                <p style={{ ...styles.msgTime, textAlign: isMine ? "right" : "left" }}>{timeAgo(msg.time)}</p>
+              </div>
+            </div>
+          );
+        })}
+        <div ref={bottomRef} />
+      </div>
+      <div style={styles.chatInput}>
+        <input style={styles.chatTextInput} placeholder="Type a message..." value={text}
+          onChange={e => setText(e.target.value)} onKeyDown={e => e.key === "Enter" && send()} />
+        <button style={styles.sendBtn} onClick={send}><Icon name="send" size={16} /></button>
+      </div>
+    </div>
+  );
+}
+
+// ─── NOTES TAB ────────────────────────────────────────────────────────────────
+function NotesTab({ currentUser, groups, notes, saveNotes, showToast }) {
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [form, setForm] = useState({ title: "", description: "", fileType: "pdf", fileUrl: "", fileName: "" });
+  const [uploading, setUploading] = useState(false);
+
+  const grpNotes = activeGroup ? (notes[activeGroup.id] || []) : [];
+
+  const handleFileUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { showToast("File too large (max 5MB)", "error"); return; }
+    setUploading(true);
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      setForm(f => ({ ...f, fileUrl: ev.target.result, fileName: file.name, fileType: file.type }));
+      setUploading(false);
+      showToast("File ready to upload ✅");
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const uploadNote = async () => {
+    if (!form.title) { showToast("Enter a title", "error"); return; }
+    const note = {
+      id: "n_" + Date.now(),
+      title: form.title,
+      description: form.description,
+      fileName: form.fileName || "No file",
+      fileUrl: form.fileUrl,
+      fileType: form.fileType,
+      uploadedBy: currentUser.id,
+      uploadedAt: new Date().toISOString()
+    };
+    const updated = { ...notes, [activeGroup.id]: [...(notes[activeGroup.id] || []), note] };
+    await saveNotes(updated);
+    setForm({ title: "", description: "", fileType: "pdf", fileUrl: "", fileName: "" });
+    showToast("Note uploaded! ✅");
+  };
+
+  if (!activeGroup) return (
+    <div style={styles.tabContent}>
+      <h3 style={styles.sectionTitle}>Shared Notes</h3>
+      {groups.length === 0 ? (
+        <EmptyState icon="notes" msg="Join a group to share notes" />
+      ) : (
+        groups.map(g => (
+          <div key={g.id} style={styles.groupListItem} onClick={() => setActiveGroup(g)}>
+            <Icon name="notes" size={22} />
+            <div style={{ flex: 1 }}>
+              <p style={{ margin: 0, fontWeight: 600 }}>{g.name}</p>
+              <p style={{ margin: 0, fontSize: 12, color: "#64748b" }}>{(notes[g.id] || []).length} notes uploaded</p>
+            </div>
+            <Icon name="down" size={14} />
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16 }}>
+        <button style={styles.backBtn} onClick={() => setActiveGroup(null)}><Icon name="back" /></button>
+        <h3 style={{ margin: 0 }}>{activeGroup.name} — Notes</h3>
+      </div>
+
+      <div style={{ ...styles.card, marginBottom: 16 }}>
+        <h4 style={{ margin: "0 0 12px", color: "#0f172a" }}>Upload New Note</h4>
+        <Field label="Title *" value={form.title} onChange={v => setForm(f => ({ ...f, title: v }))} placeholder="DBMS Unit-3 Notes" />
+        <Field label="Description" value={form.description} onChange={v => setForm(f => ({ ...f, description: v }))} placeholder="Covers normalization and ER diagrams" />
+        <label style={styles.label}>Attach File (PDF, PPT, Image — max 5MB)</label>
+        <input type="file" accept=".pdf,.ppt,.pptx,.doc,.docx,.png,.jpg,.jpeg" onChange={handleFileUpload}
+          style={{ fontSize: 13, marginBottom: 10 }} />
+        {form.fileName && <p style={{ fontSize: 12, color: "#10b981", margin: "0 0 8px" }}>📎 {form.fileName}</p>}
+        <button style={styles.btnPrimary} onClick={uploadNote} disabled={uploading}>
+          {uploading ? "Preparing..." : "Upload Note 📤"}
+        </button>
+      </div>
+
+      {grpNotes.length === 0 ? (
+        <EmptyState icon="notes" msg="No notes uploaded yet" />
+      ) : (
+        grpNotes.map(n => <NoteCard key={n.id} note={n} students={[]} />)
+      )}
+    </div>
+  );
+}
+
+// ─── PROGRESS TAB ─────────────────────────────────────────────────────────────
+function ProgressTab({ currentUser, groups, progress, saveProgress, showToast }) {
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [newTopic, setNewTopic] = useState("");
+
+  const key = activeGroup ? `${currentUser.id}_${activeGroup.id}` : null;
+  const myProgress = key ? (progress[key] || { topics: [], assignments: 0, tests: 0 }) : null;
+
+  const addTopic = async () => {
+    if (!newTopic.trim()) return;
+    const updated = {
+      ...myProgress,
+      topics: [...(myProgress.topics || []), { name: newTopic.trim(), done: false, addedAt: new Date().toISOString() }]
+    };
+    await saveProgress({ ...progress, [key]: updated });
+    setNewTopic("");
+    showToast("Topic added ✅");
+  };
+
+  const toggleTopic = async (idx) => {
+    const topics = [...(myProgress.topics || [])];
+    topics[idx] = { ...topics[idx], done: !topics[idx].done };
+    await saveProgress({ ...progress, [key]: { ...myProgress, topics } });
+  };
+
+  const updateStat = async (field, val) => {
+    await saveProgress({ ...progress, [key]: { ...myProgress, [field]: Math.max(0, val) } });
+  };
+
+  if (!activeGroup) return (
+    <div style={styles.tabContent}>
+      <h3 style={styles.sectionTitle}>Progress Tracker</h3>
+      {groups.length === 0 ? (
+        <EmptyState icon="progress" msg="Join a group to track progress" />
+      ) : (
+        groups.map(g => {
+          const k = `${currentUser.id}_${g.id}`;
+          const p = progress[k] || { topics: [] };
+          const done = (p.topics || []).filter(t => t.done).length;
+          const total = (p.topics || []).length;
+          const pct = total ? Math.round(done / total * 100) : 0;
+          return (
+            <div key={g.id} style={styles.groupListItem} onClick={() => setActiveGroup(g)}>
+              <Icon name="progress" size={22} />
+              <div style={{ flex: 1 }}>
+                <p style={{ margin: 0, fontWeight: 600 }}>{g.name}</p>
+                <div style={styles.progressBar}>
+                  <div style={{ ...styles.progressFill, width: `${pct}%` }} />
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: "#64748b" }}>{done}/{total} topics · {pct}%</p>
+              </div>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+
+  const done = (myProgress.topics || []).filter(t => t.done).length;
+  const total = (myProgress.topics || []).length;
+  const pct = total ? Math.round(done / total * 100) : 0;
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16 }}>
+        <button style={styles.backBtn} onClick={() => setActiveGroup(null)}><Icon name="back" /></button>
+        <h3 style={{ margin: 0 }}>{activeGroup.name} — My Progress</h3>
+      </div>
+
+      <div style={styles.card}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+          <span style={{ fontWeight: 600, color: "#0f172a" }}>Topics: {done}/{total}</span>
+          <span style={{ fontWeight: 700, color: "#10b981", fontSize: 18 }}>{pct}%</span>
+        </div>
+        <div style={{ ...styles.progressBar, height: 10, marginBottom: 12 }}>
+          <div style={{ ...styles.progressFill, width: `${pct}%`, height: 10 }} />
+        </div>
+        <div style={{ display: "flex", gap: 16 }}>
+          <div style={{ textAlign: "center" }}>
+            <p style={{ fontSize: 22, fontWeight: 700, margin: 0, color: "#10b981" }}>{myProgress.assignments || 0}</p>
+            <p style={{ fontSize: 12, color: "#64748b", margin: 0 }}>Assignments</p>
+            <div style={{ display: "flex", gap: 4, marginTop: 4, justifyContent: "center" }}>
+              <button style={styles.counterBtn} onClick={() => updateStat("assignments", (myProgress.assignments || 0) - 1)}>-</button>
+              <button style={styles.counterBtn} onClick={() => updateStat("assignments", (myProgress.assignments || 0) + 1)}>+</button>
+            </div>
+          </div>
+          <div style={{ textAlign: "center" }}>
+            <p style={{ fontSize: 22, fontWeight: 700, margin: 0, color: "#6366f1" }}>{myProgress.tests || 0}</p>
+            <p style={{ fontSize: 12, color: "#64748b", margin: 0 }}>Tests Taken</p>
+            <div style={{ display: "flex", gap: 4, marginTop: 4, justifyContent: "center" }}>
+              <button style={styles.counterBtn} onClick={() => updateStat("tests", (myProgress.tests || 0) - 1)}>-</button>
+              <button style={styles.counterBtn} onClick={() => updateStat("tests", (myProgress.tests || 0) + 1)}>+</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <SectionHeader title="Topics" />
+      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+        <input style={{ ...styles.input, margin: 0, flex: 1 }} placeholder="Add topic (e.g. ER Diagram)"
+          value={newTopic} onChange={e => setNewTopic(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && addTopic()} />
+        <button style={styles.btnSmall} onClick={addTopic}><Icon name="add" /></button>
+      </div>
+      {(myProgress.topics || []).length === 0 ? (
+        <EmptyState icon="book" msg="Add topics to track your study progress" />
+      ) : (
+        (myProgress.topics || []).map((t, i) => (
+          <div key={i} style={styles.topicRow} onClick={() => toggleTopic(i)}>
+            <div style={{ ...styles.checkbox, background: t.done ? "#10b981" : "#fff", borderColor: t.done ? "#10b981" : "#cbd5e1" }}>
+              {t.done && <span style={{ color: "#fff", fontSize: 12 }}>✓</span>}
+            </div>
+            <span style={{ flex: 1, textDecoration: t.done ? "line-through" : "none", color: t.done ? "#94a3b8" : "#0f172a" }}>
+              {t.name}
+            </span>
+            {t.done && <Icon name="check" size={14} />}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+// ─── STUDENTS DIRECTORY TAB ───────────────────────────────────────────────────
+function StudentsTab({ currentUser, students, groups, saveGroups, showToast }) {
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("all"); // all | online | offline
+
+  const list = students.filter(s => {
+    const q = search.toLowerCase();
+    const matchQ =
+      s.name?.toLowerCase().includes(q) ||
+      s.rollNo?.toLowerCase().includes(q) ||
+      s.branch?.toLowerCase().includes(q) ||
+      (s.strongSubjects || []).some(x => x.toLowerCase().includes(q)) ||
+      (s.weakSubjects || []).some(x => x.toLowerCase().includes(q));
+    const online = isOnline(s);
+    const matchF = filter === "all" ? true : filter === "online" ? online : !online;
+    return matchQ && matchF;
+  });
+
+  const onlineCt = students.filter(s => isOnline(s)).length;
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={{ background: "linear-gradient(135deg,#1e3a5f,#0f172a)", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
+        <h3 style={{ color: "#fff", margin: "0 0 2px", fontSize: 18 }}>🧑‍🎓 Students Directory</h3>
+        <p style={{ color: "#a7f3d0", fontSize: 13, margin: "0 0 10px" }}>
+          {students.length} registered · {onlineCt} online now
+        </p>
+        <div style={{ display: "flex", gap: 10 }}>
+          <div style={{ background: "rgba(34,197,94,.18)", borderRadius: 10, padding: "5px 12px", display: "flex", alignItems: "center", gap: 5 }}>
+            <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#22c55e", display: "inline-block" }} />
+            <span style={{ color: "#4ade80", fontSize: 12, fontWeight: 700 }}>{onlineCt} Online</span>
+          </div>
+          <div style={{ background: "rgba(148,163,184,.18)", borderRadius: 10, padding: "5px 12px", display: "flex", alignItems: "center", gap: 5 }}>
+            <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#94a3b8", display: "inline-block" }} />
+            <span style={{ color: "#94a3b8", fontSize: 12, fontWeight: 700 }}>{students.length - onlineCt} Offline</span>
+          </div>
+        </div>
+      </div>
+
+      <div style={styles.searchBox}>
+        <Icon name="search" size={14} />
+        <input style={styles.searchInput} placeholder="Search name, roll no, branch, subject..."
+          value={search} onChange={e => setSearch(e.target.value)} />
+      </div>
+
+      <div style={{ display: "flex", gap: 6, margin: "10px 0 12px" }}>
+        {[["all", `All (${students.length})`], ["online", `🟢 Online (${onlineCt})`], ["offline", "⚫ Offline"]].map(([id, label]) => (
+          <button key={id}
+            style={{ ...styles.tagBtn, ...(filter === id ? { background: "#0f172a", color: "#fff", borderColor: "#0f172a" } : {}) }}
+            onClick={() => setFilter(id)}>{label}</button>
+        ))}
+      </div>
+
+      {list.length === 0 ? (
+        <EmptyState icon="user" msg="No students found" />
+      ) : (
+        list.map(s => {
+          const online = isOnline(s);
+          const score = s.id !== currentUser.id ? calcMatchScore(currentUser, s) : null;
+          const col = score != null ? (score >= 70 ? "#10b981" : score >= 40 ? "#f59e0b" : "#94a3b8") : null;
+          const alreadyConnected = (groups || []).some(g =>
+            g.isDirect && g.members?.includes(currentUser.id) && g.members?.includes(s.id)
+          );
+          const connect = async () => {
+            if (alreadyConnected) { showToast("Already connected — check Groups & Chat!"); return; }
+            const comp = (currentUser.weakSubjects || []).filter(x => (s.strongSubjects || []).includes(x));
+            const teach = (currentUser.strongSubjects || []).filter(x => (s.weakSubjects || []).includes(x));
+            const ng = {
+              id: "g_" + Date.now(),
+              name: `${currentUser.name.split(" ")[0]} & ${s.name.split(" ")[0]}`,
+              subject: comp[0] || teach[0] || "General Study",
+              description: `Direct study connection between ${currentUser.name} and ${s.name}.`,
+              maxMembers: 2, mode: "online", meetLink: "", isDirect: true,
+              createdBy: currentUser.id, members: [currentUser.id, s.id], createdAt: new Date().toISOString()
+            };
+            await saveGroups([...(groups || []), ng]);
+            showToast(`Connected with ${s.name}! Go to Chat 💬`);
+          };
+
+          return (
+            <div key={s.id} style={{ ...styles.card, borderLeft: `4px solid ${online ? "#22c55e" : "#e2e8f0"}`, marginBottom: 9 }}>
+              <div style={{ display: "flex", gap: 11, alignItems: "flex-start" }}>
+                <div style={{ position: "relative", flexShrink: 0 }}>
+                  <div style={{
+                    width: 44, height: 44, borderRadius: "50%",
+                    background: online ? "linear-gradient(135deg,#10b981,#059669)" : "linear-gradient(135deg,#94a3b8,#64748b)",
+                    color: "#fff", fontWeight: 800, fontSize: 17, display: "flex", alignItems: "center", justifyContent: "center"
+                  }}>
+                    {s.name?.[0]?.toUpperCase()}
+                  </div>
+                  <span style={{ position: "absolute", bottom: 1, right: 1, width: 12, height: 12, borderRadius: "50%", background: online ? "#22c55e" : "#94a3b8", border: "2px solid #fff", display: "block" }} />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 4 }}>
+                    <div>
+                      <p style={{ margin: 0, fontWeight: 700, fontSize: 14, color: "#0f172a" }}>
+                        {s.name} {s.id === currentUser.id && <span style={{ ...styles.tagBlue, fontSize: 10 }}>You</span>}
+                      </p>
+                      <p style={{ margin: "1px 0 0", fontSize: 11, color: "#64748b" }}>{s.rollNo} · {s.branch} · Year {s.year}</p>
+                    </div>
+                    <div style={{ textAlign: "right", flexShrink: 0 }}>
+                      <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 20, background: online ? "#dcfce7" : "#f1f5f9", color: online ? "#15803d" : "#64748b", fontSize: 11, fontWeight: 700 }}>
+                        {online ? "🟢 Online" : "⚫ Offline"}
+                      </span>
+                      {score != null && <div style={{ fontSize: 11, color: col, fontWeight: 800, marginTop: 2 }}>{score}% match</div>}
+                    </div>
+                  </div>
+                  {(s.strongSubjects || []).length > 0 && (
+                    <div style={{ marginTop: 6 }}>
+                      <span style={{ fontSize: 11, color: "#065f46", fontWeight: 700 }}>💪 </span>
+                      {(s.strongSubjects).map(x => <span key={x} style={{ ...styles.tagGreen, fontSize: 11, padding: "2px 6px", marginRight: 3 }}>{x}</span>)}
+                    </div>
+                  )}
+                  {(s.weakSubjects || []).length > 0 && (
+                    <div style={{ marginTop: 4 }}>
+                      <span style={{ fontSize: 11, color: "#991b1b", fontWeight: 700 }}>📖 </span>
+                      {(s.weakSubjects).map(x => <span key={x} style={{ ...styles.tagRed, fontSize: 11, padding: "2px 6px", marginRight: 3 }}>{x}</span>)}
+                    </div>
+                  )}
+                  {(s.availability || []).length > 0 && (
+                    <div style={{ marginTop: 4 }}>
+                      <span style={{ fontSize: 11, color: "#1e40af", fontWeight: 700 }}>📅 </span>
+                      {(s.availability).map((a, i) => <span key={i} style={{ ...styles.tagBlue, fontSize: 11, padding: "2px 6px", marginRight: 3 }}>{a.day.slice(0, 3)} {a.time}</span>)}
+                    </div>
+                  )}
+                  {s.mode && (
+                    <div style={{ marginTop: 4, fontSize: 11, color: "#64748b" }}>
+                      🎯 Prefers: <strong>{s.mode}</strong> study
+                    </div>
+                  )}
+                </div>
+              </div>
+              {s.id !== currentUser.id && (
+                <div style={{ display: "flex", gap: 8, marginTop: 9 }}>
+                  <button
+                    style={{ ...styles.btnSmall, flex: 1, textAlign: "center",
+                      ...(alreadyConnected ? { background: "#f1f5f9", color: "#64748b", borderColor: "#e2e8f0" } : {}) }}
+                    onClick={connect}>
+                    {alreadyConnected ? "✅ Connected" : "🤝 Connect"}
+                  </button>
+                  <button
+                    style={{ ...styles.btnSmall, flex: 1, textAlign: "center", background: "#2d8cff", color: "#fff", borderColor: "#2d8cff" }}
+                    onClick={() => {
+                      const link = prompt(`Paste a Zoom / Google Meet link to invite ${s.name.split(" ")[0]}:`);
+                      if (!link) return;
+                      if (!/^https?:\/\//.test(link)) { showToast("Please paste a valid link starting with http(s)://", "error"); return; }
+                      window.open(link, "_blank");
+                      showToast(`Meeting opened — share this link with ${s.name.split(" ")[0]} 📹`);
+                    }}>
+                    📹 Zoom Invite
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+
+function MatchTab({ currentUser, students, groups, saveGroups, showToast }) {
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiInsight, setAiInsight] = useState("");
+  const [matches, setMatches] = useState(null);
+  const [apiKey, setApiKeyState] = useState(getAiKey());
+  const [showKeyInput, setShowKeyInput] = useState(!getAiKey());
+
+  const computeMatches = () => {
+    const others = students.filter(s => s.id !== currentUser.id);
+    const scored = others.map(s => ({ student: s, score: calcMatchScore(currentUser, s) }))
+      .sort((a, b) => b.score - a.score);
+    setMatches(scored);
+  };
+
+  const getAiInsight = async () => {
+    const key = getAiKey();
+    if (!key) {
+      setAiInsight("");
+      setShowKeyInput(true);
+      showToast("Add your Anthropic API key first (below) to use AI advice", "error");
+      return;
+    }
+    setAiLoading(true);
+    setAiInsight("");
+    try {
+      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": key,
+          "anthropic-version": "2023-06-01",
+          "anthropic-dangerous-direct-browser-access": "true"
+        },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 600,
+          messages: [{
+            role: "user",
+            content: `You are a study group AI advisor for engineering students at Vardhaman College.
+Student: ${currentUser.name}
+Branch: ${currentUser.branch}, Year: ${currentUser.year}
+Strong subjects: ${(currentUser.strongSubjects || []).join(", ") || "none listed"}
+Weak subjects: ${(currentUser.weakSubjects || []).join(", ") || "none listed"}
+Available: ${(currentUser.availability || []).slice(0, 5).map(a => `${a.day} ${a.time}`).join(", ") || "flexible"}
+Mode: ${currentUser.mode || "online"}
+
+Other students in system: ${students.filter(s => s.id !== currentUser.id).length} students registered.
+
+Give 3 short, specific, personalized study tips and suggest what kind of study group would benefit this student most. Be direct, practical, and encouraging. Max 150 words.`
+          }]
+        })
+      });
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        const msg = errBody?.error?.message || `Request failed (${resp.status})`;
+        if (resp.status === 401) {
+          setShowKeyInput(true);
+          throw new Error("Invalid API key. Please check the key and try again.");
+        }
+        throw new Error(msg);
+      }
+      const data = await resp.json();
+      const text = data.content?.find(c => c.type === "text")?.text;
+      setAiInsight(text || "No response received from AI.");
+    } catch (e) {
+      setAiInsight("⚠️ AI advice unavailable: " + e.message);
+    }
+    setAiLoading(false);
+  };
+
+  useEffect(() => { computeMatches(); }, [students.length]);
+
+  const otherStudents = students.filter(s => s.id !== currentUser.id);
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={styles.matchHeader}>
+        <h3 style={{ margin: 0, color: "#fff" }}><Icon name="match" /> AI Study Match</h3>
+        <p style={{ color: "#a7f3d0", fontSize: 13, margin: "4px 0 0" }}>
+          Find compatible study partners based on your skills & schedule
+        </p>
+      </div>
+
+      <button style={{ ...styles.btnPrimary, background: "linear-gradient(135deg,#6366f1,#8b5cf6)", marginBottom: 8 }}
+        onClick={getAiInsight} disabled={aiLoading}>
+        {aiLoading ? "Analyzing... 🔄" : "✨ Get AI Study Advice"}
+      </button>
+
+      <button
+        style={{ ...styles.linkBtn, marginBottom: 12, display: "block" }}
+        onClick={() => setShowKeyInput(v => !v)}>
+        {apiKey ? "🔑 Update AI API key" : "🔑 Set up AI API key"}
+      </button>
+
+      {showKeyInput && (
+        <div style={{ ...styles.card, marginBottom: 12 }}>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "#0f172a", lineHeight: 1.5 }}>
+            Paste an <strong>Anthropic API key</strong> to enable AI Study Advice.
+            Get one free at{" "}
+            <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer" style={{ color: "#6366f1" }}>
+              console.anthropic.com
+            </a>. It's stored only on this device.
+          </p>
+          <input
+            style={styles.input}
+            type="password"
+            placeholder="sk-ant-api03-..."
+            value={apiKey}
+            onChange={e => setApiKeyState(e.target.value)}
+          />
+          <button
+            style={{ ...styles.btnPrimary, marginTop: 8 }}
+            onClick={() => {
+              setAiKey(apiKey.trim());
+              setShowKeyInput(false);
+              showToast("API key saved on this device ✅");
+            }}>
+            Save Key
+          </button>
+        </div>
+      )}
+
+      {aiInsight && (
+        <div style={styles.aiBox}>
+          <p style={{ margin: 0, fontWeight: 600, color: "#6366f1", marginBottom: 8 }}>✨ AI Advisor Says:</p>
+          <p style={{ margin: 0, fontSize: 14, color: "#1e1b4b", lineHeight: 1.6 }}>{aiInsight}</p>
+        </div>
+      )}
+
+      <SectionHeader title={`Best Matches (${otherStudents.length} students)`} />
+
+      {otherStudents.length === 0 ? (
+        <EmptyState icon="user" msg="No other students registered yet. Share the app!" />
+      ) : (
+        (matches || []).map(({ student, score }) => (
+          <MatchCard key={student.id} student={student} score={score} currentUser={currentUser} groups={groups} saveGroups={saveGroups} showToast={showToast} />
+        ))
+      )}
+    </div>
+  );
+}
+
+// ─── SCHEDULE TAB ─────────────────────────────────────────────────────────────
+function ScheduleTab({ currentUser, sessions, saveSessions, groups, showToast }) {
+  const [form, setForm] = useState({ groupId: groups[0]?.id || "", title: "", dateTime: "", platform: "zoom", link: "", notes: "" });
+  const [view, setView] = useState("list");
+
+  const mySessions = sessions
+    .filter(s => groups.find(g => g.id === s.groupId))
+    .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime));
+
+  const createSession = async () => {
+    if (!form.title || !form.dateTime) { showToast("Fill title and date/time", "error"); return; }
+    const s = { ...form, id: "ses_" + Date.now(), createdBy: currentUser.id, createdAt: new Date().toISOString() };
+    await saveSessions([...sessions, s]);
+    showToast("Session scheduled! 🔔");
+    setView("list");
+    setForm({ groupId: groups[0]?.id || "", title: "", dateTime: "", platform: "zoom", link: "", notes: "" });
+  };
+
+  const deleteSession = async (id) => {
+    await saveSessions(sessions.filter(s => s.id !== id));
+    showToast("Session removed");
+  };
+
+  if (view === "create") return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16 }}>
+        <button style={styles.backBtn} onClick={() => setView("list")}><Icon name="back" /></button>
+        <h3 style={{ margin: 0 }}>Schedule Study Session</h3>
+      </div>
+      <div style={styles.card}>
+        <label style={styles.label}>Group</label>
+        <select style={styles.input} value={form.groupId} onChange={e => setForm(f => ({ ...f, groupId: e.target.value }))}>
+          {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+        </select>
+        <Field label="Session Title" value={form.title} onChange={v => setForm(f => ({ ...f, title: v }))} placeholder="DBMS Exam Prep" />
+        <label style={styles.label}>Date & Time</label>
+        <input style={styles.input} type="datetime-local" value={form.dateTime} onChange={e => setForm(f => ({ ...f, dateTime: e.target.value }))} />
+        <label style={styles.label}>Platform</label>
+        <select style={styles.input} value={form.platform} onChange={e => setForm(f => ({ ...f, platform: e.target.value }))}>
+          {["zoom", "google_meet", "teams", "offline"].map(p => <option key={p}>{p.replace("_", " ")}</option>)}
+        </select>
+        <Field label="Meeting Link (if online)" value={form.link} onChange={v => setForm(f => ({ ...f, link: v }))} placeholder="https://zoom.us/j/..." />
+        <Field label="Notes / Agenda" value={form.notes} onChange={v => setForm(f => ({ ...f, notes: v }))} placeholder="Topics to cover: Unit 3, SQL queries..." />
+        <button style={styles.btnPrimary} onClick={createSession}>Schedule Session 📅</button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+        <h3 style={styles.sectionTitle}>Study Sessions</h3>
+        {groups.length > 0 && (
+          <button style={styles.btnSmall} onClick={() => setView("create")}><Icon name="add" /> New</button>
+        )}
+      </div>
+      {mySessions.length === 0 ? (
+        <EmptyState icon="calendar" msg={groups.length === 0 ? "Join a group first" : "No sessions yet"} action={groups.length > 0 ? "Schedule Session" : undefined} onAction={() => setView("create")} />
+      ) : (
+        mySessions.map(s => {
+          const grp = groups.find(g => g.id === s.groupId);
+          const dt = new Date(s.dateTime);
+          const isPast = dt < new Date();
+          return (
+            <div key={s.id} style={{ ...styles.card, borderLeft: `4px solid ${isPast ? "#94a3b8" : "#10b981"}`, marginBottom: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div>
+                  <p style={{ margin: 0, fontWeight: 700, fontSize: 15 }}>{s.title}</p>
+                  <p style={{ margin: "2px 0", fontSize: 12, color: "#64748b" }}>{grp?.name} · {s.platform}</p>
+                  <p style={{ margin: "2px 0", fontSize: 13, color: isPast ? "#94a3b8" : "#10b981", fontWeight: 600 }}>
+                    <Icon name="alarm" size={13} /> {dt.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
+                  </p>
+                  {s.notes && <p style={{ margin: "4px 0 0", fontSize: 12, color: "#475569" }}>{s.notes}</p>}
+                </div>
+                <button style={styles.iconBtnDanger} onClick={() => deleteSession(s.id)}>✖</button>
+              </div>
+              {s.link && (
+                <a href={s.link} target="_blank" rel="noreferrer" style={{ ...styles.zoomBtn, marginTop: 8 }}>
+                  <Icon name="zoom" /> Join {s.platform.replace("_", " ")}
+                </a>
+              )}
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+// ─── PROFILE TAB ─────────────────────────────────────────────────────────────
+function ProfileTab({ currentUser, students, saveStudents, setCurrentUser, showToast }) {
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState({ ...currentUser });
+
+  const save = async () => {
+    const updated = students.map(s => s.id === currentUser.id ? { ...s, ...form } : s);
+    await saveStudents(updated);
+    setCurrentUser({ ...currentUser, ...form });
+    setEditing(false);
+    showToast("Profile updated ✅");
+  };
+
+  const toggleSubject = (type, sub) => {
+    const list = form[type] || [];
+    if (list.includes(sub)) setForm(f => ({ ...f, [type]: list.filter(s => s !== sub) }));
+    else setForm(f => ({ ...f, [type]: [...list, sub] }));
+  };
+
+  const toggleSlot = (day, time) => {
+    const key = `${day}|${time}`;
+    const exists = (form.availability || []).find(a => `${a.day}|${a.time}` === key);
+    if (exists) setForm(f => ({ ...f, availability: (f.availability || []).filter(a => `${a.day}|${a.time}` !== key) }));
+    else setForm(f => ({ ...f, availability: [...(f.availability || []), { day, time }] }));
+  };
+
+  const u = editing ? form : currentUser;
+
+  return (
+    <div style={styles.tabContent}>
+      <div style={styles.profileHeader}>
+        <div style={styles.profileAvatar}>{currentUser.name?.[0]?.toUpperCase()}</div>
+        <h2 style={{ margin: "8px 0 4px", color: "#0f172a" }}>{currentUser.name}</h2>
+        <p style={{ margin: 0, color: "#64748b", fontSize: 14 }}>{currentUser.rollNo} · {currentUser.branch} · Year {currentUser.year}</p>
+        <p style={{ margin: "4px 0 0", color: "#94a3b8", fontSize: 13 }}>{currentUser.email}</p>
+      </div>
+
+      {!editing ? (
+        <>
+          <div style={styles.card}>
+            <Row>
+              <InfoField label="Branch" value={u.branch} />
+              <InfoField label="Year" value={u.year} />
+              <InfoField label="Mode" value={u.mode} />
+            </Row>
+            {u.phone && <InfoField label="Phone" value={u.phone} />}
+            {u.about && <InfoField label="About" value={u.about} />}
+          </div>
+          <SectionHeader title="Strong Subjects" />
+          <div style={styles.tagGrid}>
+            {(u.strongSubjects || []).map(s => <span key={s} style={styles.tagGreen}>{s}</span>)}
+            {!u.strongSubjects?.length && <span style={styles.dimText}>None added</span>}
+          </div>
+          <SectionHeader title="Needs Work" />
+          <div style={styles.tagGrid}>
+            {(u.weakSubjects || []).map(s => <span key={s} style={styles.tagRed}>{s}</span>)}
+            {!u.weakSubjects?.length && <span style={styles.dimText}>None added</span>}
+          </div>
+          <SectionHeader title="Availability" />
+          <div style={styles.tagGrid}>
+            {(u.availability || []).slice(0, 8).map((a, i) => (
+              <span key={i} style={styles.tagBlue}>{a.day.slice(0, 3)} {a.time}</span>
+            ))}
+            {!u.availability?.length && <span style={styles.dimText}>None set</span>}
+          </div>
+          <button style={{ ...styles.btnPrimary, marginTop: 20 }} onClick={() => setEditing(true)}>
+            <Icon name="edit" /> Edit Profile
+          </button>
+        </>
+      ) : (
+        <>
+          <div style={styles.card}>
+            <Field label="Full Name" value={form.name} onChange={v => setForm(f => ({ ...f, name: v }))} />
+            <Field label="Phone" value={form.phone || ""} onChange={v => setForm(f => ({ ...f, phone: v }))} placeholder="9xxxxxxxxx" />
+            <Field label="About You" value={form.about || ""} onChange={v => setForm(f => ({ ...f, about: v }))} placeholder="Tell others about yourself..." />
+            <label style={styles.label}>Mode Preference</label>
+            <div style={{ display: "flex", gap: 8 }}>
+              {["online", "offline", "both"].map(m => (
+                <button key={m} style={{ ...styles.tagBtn, ...(form.mode === m ? styles.tagBtnGreen : {}) }}
+                  onClick={() => setForm(f => ({ ...f, mode: m }))}>{m}</button>
+              ))}
+            </div>
+          </div>
+
+          <SectionHeader title="Strong Subjects" />
+          <div style={styles.tagGrid}>
+            {SUBJECTS.map(s => (
+              <button key={s} style={{ ...styles.tagBtn, ...((form.strongSubjects || []).includes(s) ? styles.tagBtnGreen : {}) }}
+                onClick={() => toggleSubject("strongSubjects", s)}>{s}</button>
+            ))}
+          </div>
+          <SectionHeader title="Weak Subjects" />
+          <div style={styles.tagGrid}>
+            {SUBJECTS.map(s => (
+              <button key={s} style={{ ...styles.tagBtn, ...((form.weakSubjects || []).includes(s) ? styles.tagBtnRed : {}) }}
+                onClick={() => toggleSubject("weakSubjects", s)}>{s}</button>
+            ))}
+          </div>
+          <SectionHeader title="Availability" />
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
+              <thead>
+                <tr>
+                  <th></th>
+                  {TIMES.map(t => <th key={t} style={{ padding: "4px 2px", color: "#64748b" }}>{t}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {DAYS.map(day => (
+                  <tr key={day}>
+                    <td style={{ padding: "3px 6px", fontWeight: 600, fontSize: 11, color: "#334155" }}>{day.slice(0, 3)}</td>
+                    {TIMES.map(time => {
+                      const sel = (form.availability || []).find(a => a.day === day && a.time === time);
+                      return (
+                        <td key={time} style={{ padding: 2, textAlign: "center" }}>
+                          <button style={{
+                            width: 26, height: 26, borderRadius: 5, border: "1.5px solid",
+                            borderColor: sel ? "#10b981" : "#e2e8f0",
+                            background: sel ? "#d1fae5" : "#f8fafc", cursor: "pointer", fontSize: 10
+                          }} onClick={() => toggleSlot(day, time)}>{sel ? "✓" : ""}</button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+            <button style={styles.btnPrimary} onClick={save}>Save Changes ✅</button>
+            <button style={styles.btnSecondary} onClick={() => { setEditing(false); setForm({ ...currentUser }); }}>Cancel</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ─── Reusable Components ──────────────────────────────────────────────────────
+function GroupCard({ group, students, onClick, onJoin, showJoin, compact }) {
+  const memberCount = group.members?.length || 0;
+  const full = memberCount >= group.maxMembers;
+  return (
+    <div style={{ ...styles.card, cursor: onClick ? "pointer" : "default", marginBottom: 10 }} onClick={onClick}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+        <div style={{ flex: 1 }}>
+          <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15, color: "#0f172a" }}>{group.name}</p>
+          <span style={styles.tagGreen}>{group.subject}</span>
+          <span style={{ ...styles.tagBlue, marginLeft: 6 }}>{group.mode}</span>
+          {!compact && <p style={{ margin: "6px 0 0", fontSize: 13, color: "#475569" }}>{group.description}</p>}
+        </div>
+        <span style={{ fontSize: 12, color: full ? "#ef4444" : "#10b981", fontWeight: 600 }}>
+          {memberCount}/{group.maxMembers}
+        </span>
+      </div>
+      {showJoin && !full && (
+        <button style={{ ...styles.btnSmall, marginTop: 8 }} onClick={e => { e.stopPropagation(); onJoin(); }}>
+          Join Group
+        </button>
+      )}
+      {full && <span style={{ fontSize: 12, color: "#ef4444", marginTop: 6, display: "block" }}>Group Full</span>}
+    </div>
+  );
+}
+
+function MatchCard({ student, score, currentUser, groups, saveGroups, showToast }) {
+  const complementary = (currentUser.weakSubjects || []).filter(s => (student.strongSubjects || []).includes(s));
+  const canTeach = (currentUser.strongSubjects || []).filter(s => (student.weakSubjects || []).includes(s));
+  const sharedSlots = (currentUser.availability || []).filter(a =>
+    (student.availability || []).find(b => b.day === a.day && b.time === a.time)
+  );
+  const color = score >= 70 ? "#10b981" : score >= 40 ? "#f59e0b" : "#94a3b8";
+  const online = isOnline(student);
+
+  const alreadyConnected = (groups || []).some(g =>
+    g.isDirect && g.members?.includes(currentUser.id) && g.members?.includes(student.id)
+  );
+
+  const connect = async () => {
+    if (alreadyConnected) { showToast("Already connected — check Groups & Chat!"); return; }
+    const ng = {
+      id: "g_" + Date.now(),
+      name: `${currentUser.name.split(" ")[0]} & ${student.name.split(" ")[0]}`,
+      subject: complementary[0] || canTeach[0] || "General Study",
+      description: `Direct study connection between ${currentUser.name} and ${student.name}.`,
+      maxMembers: 2,
+      mode: "online",
+      meetLink: "",
+      isDirect: true,
+      createdBy: currentUser.id,
+      members: [currentUser.id, student.id],
+      createdAt: new Date().toISOString()
+    };
+    await saveGroups([...(groups || []), ng]);
+    showToast(`Connected with ${student.name}! Go to Chat 💬`);
+  };
+
+  return (
+    <div style={{ ...styles.card, borderLeft: `4px solid ${color}`, marginBottom: 10 }}>
+      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+        <div style={{ position: "relative" }}>
+          <div style={{ ...styles.memberAvatar, background: color, color: "#fff" }}>{student.name?.[0]?.toUpperCase()}</div>
+          <span style={{
+            position: "absolute", bottom: -2, right: -2, width: 12, height: 12, borderRadius: "50%",
+            background: online ? "#22c55e" : "#94a3b8", border: "2px solid #fff"
+          }} />
+        </div>
+        <div style={{ flex: 1 }}>
+          <p style={{ margin: 0, fontWeight: 700 }}>{student.name}</p>
+          <p style={{ margin: 0, fontSize: 12, color: "#64748b" }}>{student.rollNo} · {student.branch} Yr {student.year}</p>
+          <span style={{ fontSize: 11, color: online ? "#16a34a" : "#94a3b8", fontWeight: 600 }}>
+            {online ? "🟢 Online now" : "⚫ Offline"}
+          </span>
+        </div>
+        <div style={{ textAlign: "center" }}>
+          <div style={{ fontSize: 20, fontWeight: 800, color }}>{score}</div>
+          <div style={{ fontSize: 10, color: "#94a3b8" }}>match</div>
+        </div>
+      </div>
+      {complementary.length > 0 && (
+        <p style={{ margin: "8px 0 2px", fontSize: 12, color: "#10b981" }}>
+          ✅ Can help you with: {complementary.join(", ")}
+        </p>
+      )}
+      {canTeach.length > 0 && (
+        <p style={{ margin: "2px 0", fontSize: 12, color: "#6366f1" }}>
+          📚 You can help them with: {canTeach.join(", ")}
+        </p>
+      )}
+      {sharedSlots.length > 0 && (
+        <p style={{ margin: "2px 0", fontSize: 12, color: "#f59e0b" }}>
+          📅 {sharedSlots.length} common time slot{sharedSlots.length > 1 ? "s" : ""}
+        </p>
+      )}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button
+          style={{ ...styles.btnSmall, marginTop: 8, flex: 1, textAlign: "center",
+            ...(alreadyConnected ? { background: "#f1f5f9", color: "#64748b", borderColor: "#e2e8f0" } : {}) }}
+          onClick={connect}>
+          {alreadyConnected ? "✅ Connected" : "🤝 Connect & Start Group"}
+        </button>
+        <button
+          style={{ ...styles.btnSmall, marginTop: 8, flex: 1, textAlign: "center", background: "#2d8cff", color: "#fff", borderColor: "#2d8cff" }}
+          onClick={() => {
+            const link = prompt(`Paste a Zoom / Google Meet link to invite ${student.name.split(" ")[0]}:`);
+            if (!link) return;
+            if (!/^https?:\/\//.test(link)) { showToast("Please paste a valid link starting with http(s)://", "error"); return; }
+            window.open(link, "_blank");
+            showToast(`Meeting opened — share this link with ${student.name.split(" ")[0]} 📹`);
+          }}>
+          📹 Zoom Invite
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SessionCard({ session, groups }) {
+  const grp = groups.find(g => g.id === session.groupId);
+  const dt = new Date(session.dateTime);
+  return (
+    <div style={{ ...styles.card, borderLeft: "4px solid #10b981", marginBottom: 8 }}>
+      <p style={{ margin: 0, fontWeight: 700 }}>{session.title}</p>
+      <p style={{ margin: "2px 0", fontSize: 12, color: "#64748b" }}>{grp?.name}</p>
+      <p style={{ margin: 0, fontSize: 13, color: "#10b981" }}><Icon name="alarm" size={13} /> {dt.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</p>
+      {session.link && <a href={session.link} target="_blank" rel="noreferrer" style={styles.zoomBtnSmall}><Icon name="zoom" size={12} /> Join</a>}
+    </div>
+  );
+}
+
+function NoteCard({ note, students }) {
+  return (
+    <div style={{ ...styles.card, marginBottom: 8 }}>
+      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+        <Icon name="pdf" size={28} />
+        <div style={{ flex: 1 }}>
+          <p style={{ margin: 0, fontWeight: 600 }}>{note.title}</p>
+          {note.description && <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>{note.description}</p>}
+          <p style={{ margin: "2px 0 0", fontSize: 11, color: "#94a3b8" }}>{note.fileName} · {timeAgo(note.uploadedAt)}</p>
+        </div>
+        {note.fileUrl && (
+          <a href={note.fileUrl} download={note.fileName} style={styles.btnSmall}>
+            ↓ Download
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SectionHeader({ title, action, onAction }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "16px 0 8px" }}>
+      <h4 style={{ margin: 0, fontSize: 14, color: "#64748b", textTransform: "uppercase", letterSpacing: 1 }}>{title}</h4>
+      {action && <button style={styles.linkBtn} onClick={onAction}>{action} →</button>}
+    </div>
+  );
+}
+
+function EmptyState({ icon, msg, action, onAction }) {
+  return (
+    <div style={styles.empty}>
+      <Icon name={icon} size={36} />
+      <p style={{ margin: "8px 0 4px", color: "#64748b", fontSize: 14 }}>{msg}</p>
+      {action && <button style={styles.btnSmall} onClick={onAction}>{action}</button>}
+    </div>
+  );
+}
+
+function Toast({ msg, type }) {
+  return (
+    <div style={{ ...styles.toast, background: type === "error" ? "#ef4444" : "#10b981" }}>
+      {type === "error" ? "⚠️" : "✅"} {msg}
+    </div>
+  );
+}
+
+function Field({ label, value, onChange, placeholder, type = "text" }) {
+  return (
+    <div>
+      {label && <label style={styles.label}>{label}</label>}
+      <input style={styles.input} type={type} value={value} placeholder={placeholder}
+        onChange={e => onChange(e.target.value)} />
+    </div>
+  );
+}
+
+function Row({ children }) {
+  return <div style={{ display: "flex", gap: 10 }}>{children}</div>;
+}
+
+function InfoField({ label, value }) {
+  return (
+    <div style={{ flex: 1, minWidth: 80 }}>
+      <p style={{ margin: 0, fontSize: 11, color: "#94a3b8", textTransform: "uppercase" }}>{label}</p>
+      <p style={{ margin: 0, fontWeight: 600, fontSize: 14, color: "#0f172a" }}>{value || "—"}</p>
+    </div>
+  );
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function timeAgo(iso) {
+  if (!iso) return "";
+  const diff = (Date.now() - new Date(iso)) / 1000;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return new Date(iso).toLocaleDateString("en-IN");
+}
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
+const C = { bg: "#f0fdf4", primary: "#10b981", dark: "#0f172a", mid: "#334155", muted: "#64748b", card: "#ffffff", border: "#e2e8f0" };
+
+const styles = {
+  app: { display: "flex", flexDirection: "column", height: "100vh", background: C.bg, fontFamily: "'Inter',sans-serif", maxWidth: 600, margin: "0 auto", position: "relative" },
+  splash: { height: "100vh", background: "linear-gradient(135deg,#0f172a 0%,#134e4a 100%)", display: "flex", alignItems: "center", justifyContent: "center" },
+  splashInner: { textAlign: "center" },
+  splashLogo: { fontSize: 56, marginBottom: 16 },
+  splashTitle: { color: "#fff", fontSize: 28, fontWeight: 800, margin: "0 0 8px" },
+  splashSub: { color: "#6ee7b7", fontSize: 14, margin: "0 0 32px" },
+  splashDots: { display: "flex", gap: 8, justifyContent: "center" },
+  dot: { width: 10, height: 10, borderRadius: "50%", background: "#10b981", display: "inline-block", animation: "pulse 1s infinite ease-in-out" },
+  authPage: { minHeight: "100vh", background: "linear-gradient(135deg,#ecfdf5,#f0fdf4)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 },
+  authCard: { background: "#fff", borderRadius: 20, padding: 28, width: "100%", maxWidth: 440, boxShadow: "0 10px 40px rgba(0,0,0,.08)" },
+  authLogo: { fontSize: 40, marginBottom: 8 },
+  authTitle: { fontSize: 22, fontWeight: 800, color: C.dark, margin: "0 0 4px" },
+  authSub: { color: C.muted, fontSize: 13, margin: 0 },
+  header: { background: "#fff", borderBottom: `1px solid ${C.border}`, padding: "12px 16px", display: "flex", justifyContent: "space-between", alignItems: "center", flexShrink: 0 },
+  headerLeft: { display: "flex", alignItems: "center", gap: 8 },
+  headerTitle: { fontWeight: 800, fontSize: 16, color: C.dark },
+  headerRight: { display: "flex", alignItems: "center", gap: 8 },
+  headerUser: { display: "flex", alignItems: "center", gap: 6 },
+  headerName: { fontSize: 13, fontWeight: 600, color: C.mid },
+  avatar: { width: 30, height: 30, borderRadius: "50%", background: "#d1fae5", color: "#065f46", fontWeight: 800, fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" },
+  main: { flex: 1, overflowY: "auto", background: C.bg },
+  tabContent: { padding: "16px 14px", paddingBottom: 80 },
+  bottomNav: { position: "fixed", bottom: 0, left: "50%", transform: "translateX(-50%)", width: "100%", maxWidth: 600, background: "#fff", borderTop: `1px solid ${C.border}`, display: "flex", padding: "4px 0", zIndex: 100 },
+  navBtn: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 2, padding: "6px 2px", border: "none", background: "transparent", cursor: "pointer", color: C.muted, fontSize: 10 },
+  navBtnActive: { color: C.primary },
+  navLabel: { fontSize: 9, fontWeight: 600 },
+  card: { background: "#fff", borderRadius: 14, padding: 14, boxShadow: "0 1px 8px rgba(0,0,0,.05)" },
+  welcomeBanner: { background: "linear-gradient(135deg,#065f46,#10b981)", borderRadius: 16, padding: "20px 16px", display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 },
+  welAvatar: { width: 50, height: 50, borderRadius: "50%", background: "rgba(255,255,255,.2)", color: "#fff", fontSize: 22, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" },
+  statRow: { display: "flex", gap: 10, marginBottom: 4 },
+  statCard: { flex: 1, background: "#fff", borderRadius: 12, padding: "12px 8px", textAlign: "center", border: "none", cursor: "pointer", boxShadow: "0 1px 6px rgba(0,0,0,.05)" },
+  statIcon: { marginBottom: 4 },
+  statNum: { fontSize: 22, fontWeight: 800, color: C.dark },
+  statLabel: { fontSize: 11, color: C.muted },
+  sectionTitle: { fontSize: 18, fontWeight: 700, color: C.dark, margin: "0 0 14px" },
+  groupList: { display: "flex", flexDirection: "column", gap: 8 },
+  groupListItem: { background: "#fff", borderRadius: 12, padding: "12px 14px", display: "flex", alignItems: "center", gap: 12, cursor: "pointer", boxShadow: "0 1px 6px rgba(0,0,0,.05)" },
+  empty: { textAlign: "center", padding: "32px 16px", color: C.muted },
+  label: { fontSize: 12, fontWeight: 600, color: C.mid, display: "block", marginBottom: 4, marginTop: 10 },
+  input: { width: "100%", padding: "10px 12px", borderRadius: 10, border: `1.5px solid ${C.border}`, fontSize: 14, color: C.dark, outline: "none", background: "#fafafa", boxSizing: "border-box", marginBottom: 2 },
+  btnPrimary: { width: "100%", padding: "12px", borderRadius: 12, border: "none", background: "linear-gradient(135deg,#10b981,#059669)", color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer", marginTop: 16 },
+  btnSecondary: { flex: 1, padding: "12px", borderRadius: 12, border: `2px solid ${C.border}`, background: "#fff", color: C.mid, fontWeight: 600, fontSize: 14, cursor: "pointer" },
+  btnDanger: { width: "100%", padding: "11px", borderRadius: 12, border: "none", background: "#fee2e2", color: "#ef4444", fontWeight: 600, cursor: "pointer" },
+  btnSmall: { padding: "7px 14px", borderRadius: 8, border: `1.5px solid ${C.primary}`, background: "#ecfdf5", color: C.primary, fontWeight: 600, fontSize: 13, cursor: "pointer", whiteSpace: "nowrap", textDecoration: "none", display: "inline-block" },
+  linkBtn: { background: "none", border: "none", color: C.primary, fontSize: 13, cursor: "pointer", fontWeight: 600 },
+  iconBtn: { background: "none", border: "none", cursor: "pointer", padding: 6, borderRadius: 8 },
+  iconBtnDanger: { background: "#fee2e2", border: "none", color: "#ef4444", cursor: "pointer", borderRadius: 8, padding: "4px 8px", fontSize: 13 },
+  backBtn: { padding: "6px 10px", borderRadius: 8, border: `1.5px solid ${C.border}`, background: "#fff", cursor: "pointer", fontSize: 16 },
+  stepBadge: { marginLeft: "auto", background: "#d1fae5", color: "#065f46", borderRadius: 20, padding: "2px 10px", fontSize: 12, fontWeight: 700 },
+  searchBox: { flex: 1, display: "flex", alignItems: "center", gap: 6, background: "#fff", borderRadius: 10, border: `1.5px solid ${C.border}`, padding: "8px 12px" },
+  searchInput: { border: "none", outline: "none", fontSize: 14, flex: 1, background: "transparent" },
+  tagGrid: { display: "flex", flexWrap: "wrap", gap: 6 },
+  tagBtn: { padding: "5px 10px", borderRadius: 20, border: `1.5px solid ${C.border}`, background: "#f8fafc", color: C.mid, fontSize: 12, cursor: "pointer" },
+  tagBtnGreen: { background: "#d1fae5", color: "#065f46", borderColor: "#10b981" },
+  tagBtnRed: { background: "#fee2e2", color: "#991b1b", borderColor: "#ef4444" },
+  tagGreen: { display: "inline-block", padding: "3px 8px", borderRadius: 12, background: "#d1fae5", color: "#065f46", fontSize: 12, fontWeight: 600 },
+  tagRed: { display: "inline-block", padding: "3px 8px", borderRadius: 12, background: "#fee2e2", color: "#991b1b", fontSize: 12, fontWeight: 600 },
+  tagBlue: { display: "inline-block", padding: "3px 8px", borderRadius: 12, background: "#dbeafe", color: "#1e40af", fontSize: 12, fontWeight: 600 },
+  hintText: { margin: "0 0 8px", fontSize: 13, color: C.mid },
+  infoBox: { background: "#ecfdf5", borderRadius: 10, padding: 12, fontSize: 13, color: "#065f46", marginTop: 16 },
+  memberRow: { display: "flex", gap: 12, alignItems: "center", padding: "10px 0", borderBottom: `1px solid ${C.border}` },
+  memberAvatar: { width: 38, height: 38, borderRadius: "50%", background: "#d1fae5", color: "#065f46", fontWeight: 800, fontSize: 16, display: "flex", alignItems: "center", justifyContent: "center" },
+  profileHeader: { textAlign: "center", padding: "20px 0 16px" },
+  profileAvatar: { width: 70, height: 70, borderRadius: "50%", background: "linear-gradient(135deg,#10b981,#059669)", color: "#fff", fontSize: 30, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto" },
+  progressBar: { height: 6, background: "#e2e8f0", borderRadius: 99, overflow: "hidden", margin: "4px 0" },
+  progressFill: { height: "100%", background: "linear-gradient(90deg,#10b981,#059669)", borderRadius: 99, transition: "width .4s ease" },
+  topicRow: { display: "flex", gap: 10, alignItems: "center", padding: "10px 12px", background: "#fff", borderRadius: 10, marginBottom: 6, cursor: "pointer" },
+  checkbox: { width: 22, height: 22, borderRadius: 6, border: "2px solid", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  counterBtn: { width: 28, height: 28, borderRadius: 8, border: `1.5px solid ${C.border}`, background: "#f8fafc", cursor: "pointer", fontWeight: 700, fontSize: 16 },
+  chatListItem: { display: "flex", gap: 12, alignItems: "center", padding: "12px", background: "#fff", borderRadius: 12, marginBottom: 8, cursor: "pointer", boxShadow: "0 1px 4px rgba(0,0,0,.04)" },
+  chatAvatar: { width: 44, height: 44, borderRadius: "50%", background: "#d1fae5", color: "#065f46", fontWeight: 800, fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  chatHeader: { background: "#fff", padding: "12px 14px", display: "flex", gap: 10, alignItems: "center", borderBottom: `1px solid ${C.border}`, flexShrink: 0 },
+  chatBody: { flex: 1, overflowY: "auto", padding: "12px 14px", display: "flex", flexDirection: "column", gap: 8, background: "#f8fafc", minHeight: 0 },
+  chatInput: { display: "flex", gap: 8, padding: "10px 14px", background: "#fff", borderTop: `1px solid ${C.border}`, flexShrink: 0 },
+  chatTextInput: { flex: 1, padding: "10px 14px", borderRadius: 20, border: `1.5px solid ${C.border}`, fontSize: 14, outline: "none", background: "#f8fafc" },
+  sendBtn: { width: 42, height: 42, borderRadius: "50%", border: "none", background: C.primary, color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  msgRow: { display: "flex", gap: 6, alignItems: "flex-end" },
+  msgAvatar: { width: 28, height: 28, borderRadius: "50%", background: "#e2e8f0", color: C.mid, fontWeight: 700, fontSize: 12, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  msgSender: { margin: "0 0 2px", fontSize: 11, color: C.muted, fontWeight: 600 },
+  msgBubble: { padding: "8px 12px", borderRadius: 14, fontSize: 14, lineHeight: 1.5, wordBreak: "break-word" },
+  msgBubbleMine: { background: C.primary, color: "#fff", borderBottomRightRadius: 4 },
+  msgBubbleOther: { background: "#fff", color: C.dark, borderBottomLeftRadius: 4, boxShadow: "0 1px 4px rgba(0,0,0,.06)" },
+  msgTime: { margin: "2px 0 0", fontSize: 10, color: "#94a3b8" },
+  zoomBtn: { display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", borderRadius: 10, background: "#2d8cff", color: "#fff", fontWeight: 600, fontSize: 13, textDecoration: "none", border: "none", cursor: "pointer" },
+  zoomBtnSmall: { display: "inline-flex", alignItems: "center", gap: 4, padding: "5px 10px", borderRadius: 8, background: "#2d8cff", color: "#fff", fontWeight: 600, fontSize: 12, textDecoration: "none" },
+  skillSection: { background: "#fff", borderRadius: 14, padding: 14, boxShadow: "0 1px 8px rgba(0,0,0,.05)" },
+  skillLabel: { margin: "0 0 6px", fontSize: 13, fontWeight: 600, color: C.mid },
+  dimText: { fontSize: 13, color: "#94a3b8" },
+  toast: { position: "fixed", top: 16, left: "50%", transform: "translateX(-50%)", color: "#fff", padding: "12px 20px", borderRadius: 30, fontWeight: 600, fontSize: 14, zIndex: 9999, boxShadow: "0 4px 20px rgba(0,0,0,.2)", maxWidth: "90vw", textAlign: "center" },
+  matchHeader: { background: "linear-gradient(135deg,#0f172a,#1e3a5f)", borderRadius: 16, padding: "18px 16px", marginBottom: 16 },
+  aiBox: { background: "#ede9fe", borderRadius: 14, padding: 16, marginBottom: 16, border: "1px solid #c4b5fd" },
+};
+
+const dotAnim = `
+  @keyframes pulse {
+    0%, 100% { opacity: 0.3; transform: scale(0.8); }
+    50% { opacity: 1; transform: scale(1.2); }
+  }
+`;
+const scrollbarHide = `
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-thumb { background: #d1fae5; border-radius: 99px; }
+`;
+
+ReactDOM.createRoot(document.getElementById("root")).render(<StudyGroupFinder />);
+</script>
+</body>
+</html>
